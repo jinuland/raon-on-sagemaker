@@ -1,0 +1,68 @@
+version: 0.2
+
+# One CodeBuild project for every Raon image. deploy.py overrides the variables per build.
+#   1. DO_WEIGHTS=1  copy the model's weights from Hugging Face to S3 (pinned revisions)
+#   2. DO_IMAGE=1    build containers/<IMAGE_DIR> and push it to ECR
+
+env:
+  variables:
+    # Space-separated "<hf repo>@<revision>:<sub-folder>" items; sub-folder "." is the weights root.
+    HF_SOURCES: ""
+    S3_WEIGHTS: ""
+    IMAGE_DIR: vllm
+    ECR_REPO: raon-vllm
+    # Space-separated KEY=VALUE pairs handed to `docker build --build-arg`.
+    BUILD_ARGS: ""
+    # Optional "<git url> <branch>": the image is tagged with that branch's current commit.
+    TRACK: ""
+    DO_WEIGHTS: "1"
+    DO_IMAGE: "1"
+
+phases:
+  pre_build:
+    commands:
+      - ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+      - ECR=$ACCOUNT.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com
+      - |
+        TAG=$(date -u +%Y%m%d%H%M); SRC_COMMIT=unknown
+        if [ -n "$TRACK" ]; then
+          set -- $TRACK
+          SRC_COMMIT=$(git ls-remote "$1" "refs/heads/$2" | cut -f1)
+          TAG=$(echo $SRC_COMMIT | cut -c1-12)
+        fi
+        echo "image $IMAGE_DIR -> $ECR_REPO:$TAG (source commit $SRC_COMMIT)"
+      - df -h / | tail -1
+  build:
+    commands:
+      # `set -e` matters: without it a failed step inside a block is swallowed and the build reports success.
+      - |
+        set -e
+        if [ "$DO_WEIGHTS" = "1" ]; then
+          pip install -q "huggingface_hub>=0.30"
+          for item in $HF_SOURCES; do
+            repo="${item%%@*}"; rest="${item#*@}"; rev="${rest%%:*}"; sub="${rest#*:}"
+            echo "downloading $repo @ $rev -> /tmp/model/$sub"
+            python -c "from huggingface_hub import snapshot_download; snapshot_download('$repo', revision='$rev', local_dir='/tmp/model/$sub')"
+          done
+          find /tmp/model -name .cache -type d -prune -exec rm -rf {} +
+          rm -rf /tmp/model/assets /tmp/model/samples
+          aws s3 sync /tmp/model "$S3_WEIGHTS/" --only-show-errors --delete
+          # Written last: deploy.py treats the weights as complete only when this marker exists.
+          echo "$HF_SOURCES" | aws s3 cp - "$S3_WEIGHTS/_READY"
+          aws s3 ls "$S3_WEIGHTS/" --recursive --human-readable --summarize | tail -40
+          rm -rf /tmp/model
+        fi
+      - |
+        set -e
+        if [ "$DO_IMAGE" = "1" ]; then
+          aws ecr get-login-password | docker login --username AWS --password-stdin $ECR
+          ARGS="--build-arg SRC_COMMIT=$SRC_COMMIT"
+          for kv in $BUILD_ARGS; do ARGS="$ARGS --build-arg $kv"; done
+          docker build $ARGS -t $ECR/$ECR_REPO:$TAG -t $ECR/$ECR_REPO:latest $IMAGE_DIR
+          # Each image ships its own import check; it runs without a GPU.
+          docker run --rm --entrypoint /usr/local/bin/smoke $ECR/$ECR_REPO:$TAG
+          docker push $ECR/$ECR_REPO:$TAG
+          docker push $ECR/$ECR_REPO:latest
+          docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -5
+          echo "IMAGE_URI=$ECR/$ECR_REPO:$TAG"
+        fi
